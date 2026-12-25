@@ -1,0 +1,12 @@
+faster-whisper>=1.1.0
+huggingface-hub>=0.34.0
+numpy>=1.23.0
+sounddevice>=0.5.0
+Pillow>=10.0.0
+pystray>=0.19.0
+winotify>=1.1.0
+keyboard>=0.13.5
+PySide6>=6.8.0
+
+# Optional: only needed when building a packaged executable.
+pyinstaller>=6.0
