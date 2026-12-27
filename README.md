@@ -1,9 +1,6 @@
 # HK's Voice Timer
 
-HK's Voice Timer is a Windows desktop countdown timer controlled by spoken
-durations. It runs quietly in the system tray, records from a Windows
-microphone, and uses Whisper base.en through faster-whisper to recognize speech
-locally.
+HK's Voice Timer is a lightweight Windows countdown timer that uses local AI speech recognition to set timers through voice commands and runs quietly in the system tray. The app uses Whisper base.en through faster-whisper to recognize speech locally.
 
 ## Features
 
