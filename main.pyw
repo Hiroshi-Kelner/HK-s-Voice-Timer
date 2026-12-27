@@ -15,6 +15,7 @@ import re
 import sys
 import threading
 import webbrowser
+from datetime import datetime, timedelta
 from pathlib import Path
 import ctypes
 
@@ -68,7 +69,7 @@ PANEL = "#323232"
 PANEL_ALT = "#3C3C3C"
 LINE = "#404040"
 MUTED = "#A0A0A0"
-RECORD_SECONDS = 3          # how long to listen after tray click
+DEFAULT_RECORD_SECONDS = 3
 SAMPLE_RATE = 16000
 # ---------------------------------------------------------------------------
 # Dark title-bar helper (Windows)
@@ -148,6 +149,25 @@ def parse_spoken_duration(transcript: str) -> int | None:
     t = re.sub(r"[^\w\s]", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
 
+    # Clock times such as "2 pm", "2:30 in the afternoon", or "four pm".
+    time_match = re.search(
+        r"\b(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|"
+        r"eleven|twelve)\s*(?::\s*(\d{1,2}))?\s*"
+        r"(a m|am|p m|pm)\b",
+        t,
+    )
+    if time_match:
+        hour = _word_to_int(time_match.group(1))
+        minute = int(time_match.group(2) or 0)
+        meridiem = time_match.group(3).replace(" ", "")
+        if hour is not None and 1 <= hour <= 12 and 0 <= minute <= 59:
+            hour = hour % 12 + (12 if meridiem == "pm" else 0)
+            now = datetime.now()
+            target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if target <= now:
+                target += timedelta(days=1)
+            return int((target - now).total_seconds())
+
     hours = minutes = seconds = 0
 
     # Explicit numeric patterns first: 1h30m, 1:30, 1 hour 30, etc.
@@ -202,7 +222,7 @@ def parse_spoken_duration(transcript: str) -> int | None:
 # Audio recording
 # ---------------------------------------------------------------------------
 def record_audio(
-    seconds: float = RECORD_SECONDS,
+    seconds: float,
     speaking_cb=None,
 ) -> "np.ndarray":
     import sounddevice as sd
@@ -612,6 +632,7 @@ class SettingsWindow:
             QLineEdit,
             QMainWindow,
             QPushButton,
+            QSpinBox,
             QVBoxLayout,
             QWidget,
         )
@@ -648,7 +669,7 @@ class SettingsWindow:
         self.root.setWindowTitle(APP_NAME)
         if ICON_PATH.exists():
             self.root.setWindowIcon(QIcon(str(ICON_PATH)))
-        self.root.resize(580, 650)
+        self.root.resize(580, 700)
         self.root.setMinimumSize(480, 620)
         set_dark_title_bar(self.root)
 
@@ -719,6 +740,15 @@ class SettingsWindow:
         save.clicked.connect(self._save_hotkey)
         key_row.addWidget(save)
         shortcut_layout.addLayout(key_row)
+        record_row = QHBoxLayout()
+        record_label = QLabel("Recording duration (seconds)")
+        record_row.addWidget(record_label, 1)
+        self._record_seconds = QSpinBox()
+        self._record_seconds.setRange(1, 60)
+        self._record_seconds.setValue(self.app.record_seconds)
+        self._record_seconds.valueChanged.connect(self.app.set_record_seconds)
+        record_row.addWidget(self._record_seconds)
+        shortcut_layout.addLayout(record_row)
         layout.addWidget(shortcut)
 
         setup = QFrame()
@@ -827,7 +857,7 @@ class SettingsWindow:
         self.root.title(APP_NAME)
         self.root.iconbitmap(str(ICON_PATH))
         self.root.configure(bg=BG)
-        self.root.geometry("500x600")
+        self.root.geometry("500x640") #Window size
         self.root.minsize(460, 620)
         self.root.resizable(True, True)
         set_dark_title_bar(self.root)
@@ -882,6 +912,17 @@ class SettingsWindow:
         self._small_button(tk, key_row, "Capture", self._begin_hotkey_capture).grid(
             row=0, column=1, padx=(0, 6))
         self._small_button(tk, key_row, "Save", self._save_hotkey, accent=True).grid(row=0, column=2)
+        tk.Label(shortcut, text="Recording duration (seconds)", font=(FONT_FAMILY, 9),
+                 fg=FG, bg=PANEL).grid(row=4, column=0, sticky="w", padx=8, pady=(0, 3))
+        self._record_seconds_var = tk.IntVar(value=self.app.record_seconds)
+        record_spinbox = tk.Spinbox(
+            shortcut, from_=1, to=60, width=5, textvariable=self._record_seconds_var,
+            command=lambda: self.app.set_record_seconds(self._record_seconds_var.get()),
+            fg=FG, bg=PANEL_ALT, insertbackground=FG, relief="flat"
+        )
+        record_spinbox.grid(row=4, column=1, sticky="e", padx=8, pady=(0, 3))
+        record_spinbox.bind("<FocusOut>", lambda _event: self._save_record_seconds())
+        record_spinbox.bind("<Return>", lambda _event: self._save_record_seconds())
 
         setup = tk.Frame(shell, bg=PANEL, highlightthickness=1, highlightbackground=LINE)
         setup.grid(row=5, column=0, sticky="ew", pady=(0, 5))
@@ -1180,6 +1221,12 @@ class SettingsWindow:
         self._refresh_model_status()
         self._model_label.setText(message)
 
+    def _save_record_seconds(self):
+        try:
+            self.app.set_record_seconds(self._record_seconds_var.get())
+        except (tk.TclError, ValueError):
+            self._record_seconds_var.set(self.app.record_seconds)
+
     def _alarm_sound_text(self):
         path = self.app.alarm_sound_path
         return Path(path).name if path else "Repeating default beeps"
@@ -1314,6 +1361,7 @@ class VoiceTimerApp:
         self._listen_lock = threading.Lock()
         self.hotkey = DEFAULT_HOTKEY
         self._hotkey_handle = None
+        self.record_seconds = DEFAULT_RECORD_SECONDS
         try:
             saved_settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
             if not isinstance(saved_settings, dict):
@@ -1321,6 +1369,10 @@ class VoiceTimerApp:
         except (OSError, ValueError):
             saved_settings = {}
         self.hotkey = saved_settings.get("hotkey", DEFAULT_HOTKEY)
+        try:
+            self.record_seconds = max(1, min(60, int(saved_settings.get("record_seconds", DEFAULT_RECORD_SECONDS))))
+        except (TypeError, ValueError):
+            self.record_seconds = DEFAULT_RECORD_SECONDS
         self.alarm_sound_path = saved_settings.get("alarm_sound")
         if not isinstance(self.alarm_sound_path, str):
             self.alarm_sound_path = None
@@ -1400,9 +1452,17 @@ class VoiceTimerApp:
             saved_settings = {}
         saved_settings["hotkey"] = self.hotkey
         saved_settings["alarm_sound"] = self.alarm_sound_path
+        saved_settings["record_seconds"] = self.record_seconds
         SETTINGS_PATH.write_text(
             json.dumps(saved_settings, indent=2), encoding="utf-8"
         )
+
+    def set_record_seconds(self, seconds: int):
+        self.record_seconds = max(1, min(60, int(seconds)))
+        try:
+            self._save_settings()
+        except Exception as e:
+            self.settings.set_status(f"Could not save recording duration: {e}")
 
     def set_alarm_sound(self, path):
         previous_path = self.alarm_sound_path
@@ -1506,7 +1566,7 @@ class VoiceTimerApp:
                 return
 
             audio = record_audio(
-                RECORD_SECONDS,
+                self.record_seconds,
                 speaking_cb=self.settings.set_speaking,
             )
 

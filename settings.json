@@ -1,4 +1,5 @@
 {
   "hotkey": "shift+f1",
-  "alarm_sound": null
+  "alarm_sound": null,
+  "record_seconds": 3
 }

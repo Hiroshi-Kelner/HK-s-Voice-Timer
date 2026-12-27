@@ -43,10 +43,7 @@ The model recognizes English speech, uses CPU int8 inference and voice activity
 detection, and stays loaded in the main process while the app runs. On startup,
 the app displays a loading status and then minimizes to the system tray.
 
-If the model directory or model weights are missing, open the app settings (right click on system tray icon) and use
-**SETUP -> Voice model -> Install**. The app downloads the model into the
-application folder, next to `main.pyw` or the packaged executable. No separate
-speech API key is required.
+If the model directory or model weights are missing, open the app settings (right click on system tray icon) and use the setup tool. The app downloads the model into the application folder. 
 
 ## Using the app
 
@@ -113,14 +110,14 @@ not remove the project files or application settings.
 | Path | Purpose |
 | --- | --- |
 | `main.pyw` | Main application entry point |
-| `settings.json` | Saved global shortcut and custom alarm sound path |
+| `settings.json` | Saved global shortcut, alarm sound path, and recording duration |
 | `icon.ico` | Application and tray icon |
 | `GoogleSans-VariableFont_GRAD,opsz,wght.ttf` | Interface font |
 | `faster-whisper-base.en\` | Downloaded local speech model |
 | `add_to_startup.bat` | Add the app to Windows Startup |
 | `remove_from_startup.bat` | Remove the app from Windows Startup |
 
-Keep `settings.json` writable. The app updates its hotkey and alarm settings
+Keep `settings.json` writable. The app updates its shortcut, alarm, and recording duration settings
 inside this file.
 
 ## Troubleshooting
