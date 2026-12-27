@@ -88,23 +88,6 @@ deleted, the app reports the problem and falls back to the default beep.
 window, but it does not start a timer. Use this to check microphone access,
 speech recognition, and spoken-duration parsing.
 
-## Start with Windows
-
-Run `add_to_startup.bat` to create an **HK's Voice Timer** shortcut in your
-current user's Startup folder.
-
-The script prefers a packaged executable at:
-
-```text
-dist\HK's Voice Timer.exe
-```
-
-Otherwise, it uses `.venv\Scripts\pythonw.exe` and falls back to `pythonw.exe`
-from `PATH`.
-
-Run `remove_from_startup.bat` to remove the Startup shortcut. These scripts do
-not remove the project files or application settings.
-
 ## Configuration and files
 
 | Path | Purpose |
