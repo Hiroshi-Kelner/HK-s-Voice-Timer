@@ -1,9 +1,6 @@
 # HK's Voice Timer
 
-HK's Voice Timer is a Windows desktop countdown timer controlled by spoken
-durations. It runs quietly in the system tray, records from a Windows
-microphone, and uses Whisper base.en through faster-whisper to recognize speech
-locally.
+HK's Voice Timer is a lightweight Windows countdown timer that uses local AI speech recognition to set timers through voice commands and runs quietly in the system tray. The app uses Whisper base.en through faster-whisper to recognize speech locally.
 
 ## Features
 
@@ -93,23 +90,6 @@ deleted, the app reports the problem and falls back to the default beep.
 **Test listen** records and transcribes speech for the same three-second
 window, but it does not start a timer. Use this to check microphone access,
 speech recognition, and spoken-duration parsing.
-
-## Start with Windows
-
-Run `add_to_startup.bat` to create an **HK's Voice Timer** shortcut in your
-current user's Startup folder.
-
-The script prefers a packaged executable at:
-
-```text
-dist\HK's Voice Timer.exe
-```
-
-Otherwise, it uses `.venv\Scripts\pythonw.exe` and falls back to `pythonw.exe`
-from `PATH`.
-
-Run `remove_from_startup.bat` to remove the Startup shortcut. These scripts do
-not remove the project files or application settings.
 
 ## Configuration and files
 
