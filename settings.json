@@ -1,5 +1,9 @@
 {
   "hotkey": "shift+f1",
   "alarm_sound": null,
-  "record_seconds": 3
+  "record_seconds": 3,
+  "announce_timer": true,
+  "tts_speed": 118,
+  "tts_volume": 100,
+  "tts_voice": "male"
 }

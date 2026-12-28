@@ -20,13 +20,25 @@ from pathlib import Path
 import ctypes
 
 try:
-    from PySide6.QtCore import QObject, Qt
+    from PySide6.QtCore import QObject, Qt, Signal
     from PySide6.QtWidgets import QMainWindow, QWidget
 except ImportError:
     Qt = None
     QMainWindow = object
     QWidget = object
     QObject = object
+    Signal = None
+
+if Signal is not None:
+    class UiDispatcher(QObject):
+        requested = Signal(object, object)
+
+        def __init__(self):
+            super().__init__()
+            self.requested.connect(self._invoke, Qt.QueuedConnection)
+
+        def _invoke(self, callback, args):
+            callback(*args)
 
 # ---------------------------------------------------------------------------
 # Paths & constants
@@ -59,18 +71,93 @@ FONT_FAMILY = "Google Sans"
 MODEL_DIR = APP_DIR / "faster-whisper-base.en"
 MODEL_ID = "Systran/faster-whisper-base.en"
 SETTINGS_PATH = APP_DIR / "settings.json"
+MIC_IDLE_ICON_PATH = _resource("assets/microphone.svg")
+MIC_ACTIVE_ICON_PATH = _resource("assets/microphone-active.svg")
+CHECK_ICON_PATH = _resource("assets/check.png")
 DEFAULT_HOTKEY = "shift + f1"
 APP_NAME = "HK's Voice Timer"
 NOTIFICATION_PROTOCOL_ID = "hk-voice-timer"
-BG = "#282828"
-FG = "#EDEDED"
+
+# Refined dark palette – slightly deeper panels, clearer hierarchy
+BG = "#1E1E1E"
+FG = "#F2F2F2"
 ACCENT = "#FFFFFF"
-PANEL = "#323232"
-PANEL_ALT = "#3C3C3C"
-LINE = "#404040"
-MUTED = "#A0A0A0"
+ACCENT_SOFT = "#E8E8E8"
+PANEL = "#2A2A2A"
+PANEL_ALT = "#333333"
+PANEL_HOVER = "#3A3A3A"
+LINE = "#3F3F3F"
+MUTED = "#9A9A9A"
+SUCCESS = "#6FAFA5"
 DEFAULT_RECORD_SECONDS = 3
+DEFAULT_TTS_SPEED = 100
+MIN_TTS_SPEED = 50
+MAX_TTS_SPEED = 200
 SAMPLE_RATE = 16000
+
+# ---------------------------------------------------------------------------
+# Global shortcut (Windows RegisterHotKey)
+# ---------------------------------------------------------------------------
+def parse_shortcut(text: str) -> tuple[int, int]:
+    """Turn "shift + f1" into Windows (modifier flags, virtual key code)."""
+    mods = {"alt": 0x1, "ctrl": 0x2, "control": 0x2, "shift": 0x4, "win": 0x8, "windows": 0x8, "meta": 0x8}
+    keys = {
+        "space": 0x20, "tab": 0x09, "return": 0x0D, "enter": 0x0D, "esc": 0x1B,
+        "backspace": 0x08, "ins": 0x2D, "insert": 0x2D, "del": 0x2E, "delete": 0x2E,
+        "home": 0x24, "end": 0x23, "pgup": 0x21, "pgdown": 0x22,
+        "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28, "pause": 0x13,
+    }
+    keys.update({f"f{n}": 0x6F + n for n in range(1, 25)})
+    keys.update({c: ord(c.upper()) for c in "abcdefghijklmnopqrstuvwxyz0123456789"})
+    *modifiers, key = [part.strip() for part in text.lower().split("+")]
+    flags = 0
+    for name in modifiers:
+        if name not in mods:
+            raise ValueError(f"unknown modifier '{name}'")
+        flags |= mods[name]
+    if key not in keys:
+        raise ValueError(f"unsupported key '{key}'")
+    return flags, keys[key]
+
+
+class GlobalHotkey:
+    """Owns one registered shortcut and the thread that receives it."""
+
+    def __init__(self, combo: tuple[int, int], callback):
+        self.combo = combo
+        self._callback = callback
+        self._error = 0
+        self._thread_id = 0
+        self._ready = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        self._ready.wait()
+        if self._error:
+            raise OSError(f"Windows refused the shortcut (error {self._error}); another app may be using it")
+
+    def _run(self):
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self._thread_id = ctypes.windll.kernel32.GetCurrentThreadId()
+        msg = wintypes.MSG()
+        user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)  # create the message queue
+        flags, key = self.combo
+        if not user32.RegisterHotKey(None, 1, flags | 0x4000, key):  # 0x4000 = no auto-repeat
+            self._error = ctypes.get_last_error()
+            self._ready.set()
+            return
+        self._ready.set()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == 0x0312:  # WM_HOTKEY
+                self._callback()
+        user32.UnregisterHotKey(None, 1)
+
+    def stop(self):
+        ctypes.windll.user32.PostThreadMessageW(self._thread_id, 0x0012, 0, 0)  # WM_QUIT
+        self._thread.join(timeout=1)
+
+
 # ---------------------------------------------------------------------------
 # Dark title-bar helper (Windows)
 # ---------------------------------------------------------------------------
@@ -218,6 +305,27 @@ def parse_spoken_duration(transcript: str) -> int | None:
     return hours * 3600 + minutes * 60 + seconds
 
 
+def format_timer_confirmation(duration_seconds: int) -> str:
+    hours, remainder = divmod(duration_seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    parts = [
+        f"{value} {unit}{'s' if value != 1 else ''}"
+        for value, unit in (
+            (hours, "hour"),
+            (minutes, "minute"),
+            (seconds, "second"),
+        )
+        if value
+    ]
+    if not parts:
+        parts.append("0 seconds")
+    if len(parts) > 1:
+        duration = ", ".join(parts[:-1]) + f" and {parts[-1]}"
+    else:
+        duration = parts[0]
+    return f"Your timer for {duration} has been set."
+
+
 # ---------------------------------------------------------------------------
 # Audio recording
 # ---------------------------------------------------------------------------
@@ -350,7 +458,7 @@ def create_timer_window(app, duration_seconds):
         def __init__(self):
             from PySide6.QtCore import QTimer
             from PySide6.QtGui import QFont, QIcon
-            from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
+            from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget, QFrame
 
             super().__init__()
             self.app = app
@@ -362,35 +470,56 @@ def create_timer_window(app, duration_seconds):
             self.beep_path = None
             self.closing = False
             self.notification_callback_name = None
+            self._was_maximized_before_fullscreen = False
 
             hours, remainder = divmod(duration_seconds, 3600)
             minutes = remainder // 60
-            self.setWindowTitle(f"Timer for {hours} hours and {minutes} minutes")
+            self.setWindowTitle(f"Timer · {hours}h {minutes}m")
             if ICON_PATH.exists():
                 self.setWindowIcon(QIcon(str(ICON_PATH)))
             set_dark_title_bar(self)
-            self.setFixedSize(360, 180)
+            self.resize(380, 220)
+            self.setMinimumSize(300, 180)
 
-            layout = QVBoxLayout()
-            layout.setContentsMargins(24, 22, 24, 22)
-            layout.setSpacing(12)
-            remaining_label = QLabel("TIME REMAINING")
-            remaining_label.setStyleSheet(
-                f"color: {MUTED}; font-size: 10px; font-weight: 700;"
-            )
-            remaining_label.setAlignment(Qt.AlignCenter)
-            layout.addWidget(remaining_label)
-            self.countdown_label = QLabel()
-            self.countdown_label.setAlignment(Qt.AlignCenter)
-            self.countdown_label.setFont(QFont(FONT_FAMILY, 32, QFont.Bold))
-            layout.addWidget(self.countdown_label)
-            self.state_label = QLabel("Your timer is running.")
-            self.state_label.setAlignment(Qt.AlignCenter)
-            self.state_label.setStyleSheet(f"color: {MUTED};")
-            layout.addWidget(self.state_label)
             central = QWidget()
-            central.setLayout(layout)
+            central.setObjectName("timerRoot")
+            layout = QVBoxLayout(central)
+            layout.setContentsMargins(28, 26, 28, 26)
+            layout.setSpacing(8)
+
+            layout.addStretch(1)
+
+            self.countdown_label = QLabel()
+            self.countdown_label.setObjectName("timerDigits")
+            self.countdown_label.setAlignment(Qt.AlignCenter)
+            self.countdown_label.setFont(QFont(FONT_FAMILY, 42, QFont.Bold))
+            layout.addWidget(self.countdown_label)
+
+            layout.addStretch(1)
             self.setCentralWidget(central)
+
+            self.setStyleSheet(f"""
+                QMainWindow, QWidget#timerRoot {{
+                    background-color: {BG};
+                }}
+                QLabel#timerCaption {{
+                    color: {MUTED};
+                    font-size: 11px;
+                    font-weight: 700;
+                    letter-spacing: 1.2px;
+                }}
+                QLabel#timerDigits {{
+                    color: {FG};
+                    font-weight: 700;
+                    letter-spacing: -1px;
+                }}
+                QLabel#timerStatus {{
+                    color: {MUTED};
+                    font-size: 13px;
+                }}
+            """)
+
+            self._update_countdown_font()
 
             self.clock = QTimer(self)
             self.clock.setInterval(200)
@@ -398,6 +527,31 @@ def create_timer_window(app, duration_seconds):
             self.deadline = time.monotonic() + duration_seconds
             self._update_countdown()
             self.clock.start()
+
+        def resizeEvent(self, event):
+            super().resizeEvent(event)
+            self._update_countdown_font()
+
+        def keyPressEvent(self, event):
+            if event.key() == Qt.Key_F11 and event.modifiers() == Qt.NoModifier:
+                if self.isFullScreen():
+                    if self._was_maximized_before_fullscreen:
+                        self.showMaximized()
+                    else:
+                        self.showNormal()
+                else:
+                    self._was_maximized_before_fullscreen = self.isMaximized()
+                    self.showFullScreen()
+                event.accept()
+                return
+            super().keyPressEvent(event)
+
+        def _update_countdown_font(self):
+            if not hasattr(self, "countdown_label"):
+                return
+            font = self.countdown_label.font()
+            font.setPointSizeF(max(24.0, min(self.width() * 0.11, self.height() * 0.22)))
+            self.countdown_label.setFont(font)
 
         def _update_countdown(self):
             remaining = max(
@@ -414,9 +568,11 @@ def create_timer_window(app, duration_seconds):
         def _finish(self):
             self.finished = True
             self.clock.stop()
+            self.countdown_label.setStyleSheet(f"color: {SUCCESS};")
             self.state_label.setText(
                 "Timer complete — close this window to stop the alarm."
             )
+            self.state_label.setStyleSheet(f"color: {FG}; font-weight: 600;")
             self._play_alarm()
             self.app.timer_finished(self)
 
@@ -549,13 +705,28 @@ class MicIndicator(QWidget):
         self.listening = False
         self.speaking = False
         self.phase = 0.0
-        self.setFixedSize(76, 76)
+        self.setFixedSize(84, 84)
+        self._idle_renderer = None
+        self._active_renderer = None
+        self._load_renderers()
 
         from PySide6.QtCore import QTimer
 
         self._timer = QTimer(self)
-        self._timer.setInterval(70)
+        self._timer.setInterval(50)
         self._timer.timeout.connect(self._tick)
+
+    def _load_renderers(self):
+        from PySide6.QtSvg import QSvgRenderer
+
+        idle_svg = MIC_IDLE_ICON_PATH.read_text(encoding="utf-8").replace(
+            "currentColor", MUTED
+        )
+        active_svg = MIC_ACTIVE_ICON_PATH.read_text(encoding="utf-8").replace(
+            "currentColor", FG
+        )
+        self._idle_renderer = QSvgRenderer(idle_svg.encode("utf-8"))
+        self._active_renderer = QSvgRenderer(active_svg.encode("utf-8"))
 
     def set_state(self, listening=False, speaking=False):
         self.listening = listening
@@ -569,73 +740,102 @@ class MicIndicator(QWidget):
         self.update()
 
     def _tick(self):
-        self.phase += 0.35
+        self.phase += 0.28
         self.update()
 
     def paintEvent(self, event):
         from PySide6.QtCore import QRectF
-        from PySide6.QtGui import QColor, QPainter, QPen
+        from PySide6.QtGui import QColor, QPainter, QPen, QRadialGradient
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor(PANEL))
 
-        cx, cy = 38.0, 38.0
+        # Soft circular background
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(PANEL_ALT))
+        painter.drawEllipse(4, 4, 76, 76)
+
+        cx, cy = 42.0, 42.0
+
         if self.speaking:
-            radius = 30.0 + 4.0 * (1.0 + math.sin(self.phase))
-            pen = QPen(QColor(ACCENT))
+            # Pulsing outer ring
+            pulse = 0.5 + 0.5 * math.sin(self.phase)
+            radius = 28.0 + 6.0 * pulse
+            pen = QPen(QColor(255, 255, 255, int(80 + 100 * pulse)))
             pen.setWidth(2)
             painter.setPen(pen)
             painter.setBrush(Qt.NoBrush)
             painter.drawEllipse(QRectF(cx - radius, cy - radius, radius * 2, radius * 2))
 
-        painter.setPen(QPen(QColor(ACCENT if self.listening else MUTED), 2.5))
-        painter.setBrush(Qt.NoBrush)
-        painter.drawArc(QRectF(16, 25, 44, 38), 180 * 16, 180 * 16)
-        painter.drawArc(QRectF(10, 30, 56, 44), 205 * 16, 130 * 16)
+            # Soft glow
+            glow = QRadialGradient(cx, cy, 36)
+            glow.setColorAt(0.0, QColor(255, 255, 255, 30))
+            glow.setColorAt(1.0, QColor(255, 255, 255, 0))
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(glow)
+            painter.drawEllipse(QRectF(cx - 36, cy - 36, 72, 72))
 
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor(FG))
-        painter.drawRoundedRect(QRectF(27, 10, 22, 38), 11, 11)
-
-        painter.setBrush(QColor(MUTED))
-        painter.drawRoundedRect(QRectF(36, 60, 4, 9), 2, 2)
-        painter.drawRoundedRect(QRectF(25, 69, 26, 3), 1.5, 1.5)
+        renderer = self._active_renderer if self.listening or self.speaking else self._idle_renderer
+        if renderer is not None:
+            renderer.render(painter, QRectF(18, 18, 48, 48))
 
 
 class SettingsWindow:
     def __init__(self, app: "VoiceTimerApp"):
         self.app = app
         self.root = None
-        self._pulse_phase = 0.0
         self._model_button = None
-        self._model_var = None
-        self._status_var = None
-        self._transcript_var = None
-        self._mic_canvas = None
+        self._status_label = None
+        self._transcript_label = None
+        self._mic_indicator = None
         self._listen_button = None
-        self._pulse_after_id = None
-        self._hotkey_var = None
+        self._hotkey_edit = None
         self._model_action = None
         self._alarm_sound_label = None
-        self._alarm_var = None
+        self._model_label = None
+        self._record_seconds = None
+        self._tts_speed = None
+        self._tts_volume = None
+        self._tts_voice = None
+        self._announce_timer = None
+        self._state_badge = None
 
     def show(self):
-        from PySide6.QtCore import Qt
-        from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPalette
+        from PySide6.QtCore import QSize, Qt
+        from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPalette, QPainter, QPen
         from PySide6.QtWidgets import (
             QApplication,
             QFrame,
+            QCheckBox,
+            QComboBox,
             QFileDialog,
             QHBoxLayout,
             QLabel,
             QLineEdit,
             QMainWindow,
             QPushButton,
+            QScrollArea,
             QSpinBox,
+            QStyle,
+            QStyleOptionButton,
+            QToolButton,
             QVBoxLayout,
             QWidget,
         )
+
+        class TimerCheckBox(QCheckBox):
+            def paintEvent(self, event):
+                super().paintEvent(event)
+                if not self.isChecked():
+                    return
+                option = QStyleOptionButton()
+                self.initStyleOption(option)
+                rect = self.style().subElementRect(QStyle.SE_CheckBoxIndicator, option, self)
+                painter = QPainter(self)
+                painter.setRenderHint(QPainter.Antialiasing)
+                painter.setPen(QPen(Qt.black, 2.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                painter.drawLine(rect.left() + 4, rect.center().y(), rect.left() + 7, rect.bottom() - 4)
+                painter.drawLine(rect.left() + 7, rect.bottom() - 4, rect.right() - 3, rect.top() + 4)
 
         if self.root is not None:
             self.root.show()
@@ -669,99 +869,144 @@ class SettingsWindow:
         self.root.setWindowTitle(APP_NAME)
         if ICON_PATH.exists():
             self.root.setWindowIcon(QIcon(str(ICON_PATH)))
-        self.root.resize(580, 700)
-        self.root.setMinimumSize(480, 620)
+        self.root.resize(520, 620) ### Window Size
+        self.root.setMinimumSize(440, 480)
         set_dark_title_bar(self.root)
 
         central = QWidget()
+        central.setObjectName("central")
         layout = QVBoxLayout(central)
-        layout.setContentsMargins(22, 18, 22, 14)
-        layout.setSpacing(12)
-        self.root.setCentralWidget(central)
+        layout.setContentsMargins(24, 20, 24, 16)
+        layout.setSpacing(14)
+        # Scroll on short screens instead of squeezing the cards over the button
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(central)
+        self.root.setCentralWidget(scroll)
 
+        # ── Header ────────────────────────────────────────────────────────
         title_row = QHBoxLayout()
+        title_row.setSpacing(12)
         title = QLabel(APP_NAME)
         title.setObjectName("appTitle")
         title_row.addWidget(title)
         title_row.addStretch()
-        state = QLabel("SYSTEM READY")
-        state.setObjectName("stateBadge")
-        title_row.addWidget(state)
         layout.addLayout(title_row)
 
-        console = QFrame()
-        console.setObjectName("console")
-        console_layout = QHBoxLayout(console)
-        console_layout.setContentsMargins(18, 16, 18, 16)
-        console_layout.setSpacing(16)
-        self._mic_indicator = MicIndicator()
-        console_layout.addWidget(self._mic_indicator)
-        status_layout = QVBoxLayout()
-        status_layout.setSpacing(4)
-        mic_label = QLabel("MICROPHONE")
-        mic_label.setObjectName("sectionLabel")
-        status_layout.addWidget(mic_label)
-        self._status_label = QLabel(self.app.status)
-        self._status_label.setObjectName("statusText")
-        self._status_label.setWordWrap(True)
-        status_layout.addWidget(self._status_label)
-        console_layout.addLayout(status_layout, 1)
-        layout.addWidget(console)
-
-        self._listen_button = QPushButton("Start listening")
+        self._listen_button = QToolButton()
+        self._listen_button.setText("Listen")
         self._listen_button.setObjectName("primaryButton")
-        self._listen_button.setMinimumHeight(48)
+        self._listen_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self._listen_button.setIcon(QIcon(str(MIC_IDLE_ICON_PATH)))
+        self._listen_button.setIconSize(QSize(16, 16))
+        self._listen_button.setCursor(Qt.PointingHandCursor)
         self._listen_button.clicked.connect(lambda: self.app._on_listen())
-        layout.addWidget(self._listen_button)
+        title_row.addWidget(self._listen_button)
 
-        example = QLabel("Try:  “Start a 25 minute timer”")
-        example.setObjectName("muted")
-        layout.addWidget(example)
-
+        # ── Shortcut card ─────────────────────────────────────────────────
         shortcut = QFrame()
         shortcut.setObjectName("panel")
         shortcut_layout = QVBoxLayout(shortcut)
-        shortcut_layout.setContentsMargins(14, 12, 14, 12)
-        shortcut_layout.setSpacing(8)
-        shortcut_label = QLabel("GLOBAL SHORTCUT")
+        shortcut_layout.setContentsMargins(16, 14, 16, 14)
+        shortcut_layout.setSpacing(10)
+
+        shortcut_label = QLabel("GENERAL SETTINGS")
         shortcut_label.setObjectName("sectionLabel")
         shortcut_layout.addWidget(shortcut_label)
+
         key_row = QHBoxLayout()
         key_row.setSpacing(8)
         self._hotkey_edit = QLineEdit(self.app.hotkey)
         self._hotkey_edit.setObjectName("hotkey")
+        self._hotkey_edit.setMinimumHeight(36)
         key_row.addWidget(self._hotkey_edit, 1)
         capture = QPushButton("Capture")
         capture.setObjectName("secondaryButton")
+        capture.setCursor(Qt.PointingHandCursor)
         capture.clicked.connect(self._begin_hotkey_capture)
         key_row.addWidget(capture)
         save = QPushButton("Save")
         save.setObjectName("accentButton")
+        save.setCursor(Qt.PointingHandCursor)
         save.clicked.connect(self._save_hotkey)
         key_row.addWidget(save)
         shortcut_layout.addLayout(key_row)
+
         record_row = QHBoxLayout()
-        record_label = QLabel("Recording duration (seconds)")
+        record_label = QLabel("Recording duration")
+        record_label.setObjectName("rowLabel")
         record_row.addWidget(record_label, 1)
         self._record_seconds = QSpinBox()
         self._record_seconds.setRange(1, 60)
         self._record_seconds.setValue(self.app.record_seconds)
+        self._record_seconds.setSuffix(" s")
+        self._record_seconds.setMinimumHeight(32)
         self._record_seconds.valueChanged.connect(self.app.set_record_seconds)
         record_row.addWidget(self._record_seconds)
         shortcut_layout.addLayout(record_row)
+
+        tts_speed_row = QHBoxLayout()
+        tts_speed_label = QLabel("Speech speed")
+        tts_speed_label.setObjectName("rowLabel")
+        tts_speed_row.addWidget(tts_speed_label, 1)
+        self._tts_speed = QSpinBox()
+        self._tts_speed.setRange(MIN_TTS_SPEED, MAX_TTS_SPEED)
+        self._tts_speed.setValue(self.app.tts_speed)
+        self._tts_speed.setSuffix(" %")
+        self._tts_speed.setMinimumHeight(32)
+        self._tts_speed.valueChanged.connect(self.app.set_tts_speed)
+        tts_speed_row.addWidget(self._tts_speed)
+        shortcut_layout.addLayout(tts_speed_row)
+
+        tts_volume_row = QHBoxLayout()
+        tts_volume_label = QLabel("Speech volume")
+        tts_volume_label.setObjectName("rowLabel")
+        tts_volume_row.addWidget(tts_volume_label, 1)
+        self._tts_volume = QSpinBox()
+        self._tts_volume.setRange(0, 100)
+        self._tts_volume.setValue(self.app.tts_volume)
+        self._tts_volume.setSuffix(" %")
+        self._tts_volume.setMinimumHeight(32)
+        self._tts_volume.valueChanged.connect(self.app.set_tts_volume)
+        tts_volume_row.addWidget(self._tts_volume)
+        shortcut_layout.addLayout(tts_volume_row)
+
+        tts_voice_row = QHBoxLayout()
+        tts_voice_label = QLabel("Voice")
+        tts_voice_label.setObjectName("rowLabel")
+        tts_voice_row.addWidget(tts_voice_label, 1)
+        self._tts_voice = QComboBox()
+        self._tts_voice.addItem("Female", "female")
+        self._tts_voice.addItem("Male", "male")
+        self._tts_voice.setCurrentIndex(self._tts_voice.findData(self.app.tts_voice))
+        self._tts_voice.setMinimumHeight(32)
+        self._tts_voice.currentIndexChanged.connect(
+            lambda: self.app.set_tts_voice(self._tts_voice.currentData())
+        )
+        tts_voice_row.addWidget(self._tts_voice)
+        shortcut_layout.addLayout(tts_voice_row)
+
+        self._announce_timer = TimerCheckBox("Speak with timer confirmation")
+        self._announce_timer.setChecked(self.app.announce_timer)
+        self._announce_timer.toggled.connect(self.app.set_announce_timer)
+        shortcut_layout.addWidget(self._announce_timer)
         layout.addWidget(shortcut)
 
+        # ── Setup card ────────────────────────────────────────────────────
         setup = QFrame()
         setup.setObjectName("panel")
         setup_layout = QVBoxLayout(setup)
-        setup_layout.setContentsMargins(14, 12, 14, 12)
-        setup_layout.setSpacing(8)
+        setup_layout.setContentsMargins(16, 14, 16, 14)
+        setup_layout.setSpacing(10)
+
         setup_label = QLabel("SETUP")
         setup_label.setObjectName("sectionLabel")
         setup_layout.addWidget(setup_label)
 
         model_row = QHBoxLayout()
         model_text = QVBoxLayout()
+        model_text.setSpacing(2)
         model_title = QLabel("Voice model")
         model_title.setObjectName("rowTitle")
         model_text.addWidget(model_title)
@@ -771,6 +1016,7 @@ class SettingsWindow:
         model_row.addLayout(model_text, 1)
         self._model_button = QPushButton("Install")
         self._model_button.setObjectName("secondaryButton")
+        self._model_button.setCursor(Qt.PointingHandCursor)
         self._model_button.clicked.connect(
             lambda: self._model_action() if self._model_action else None
         )
@@ -784,6 +1030,7 @@ class SettingsWindow:
 
         alarm_row = QHBoxLayout()
         alarm_text = QVBoxLayout()
+        alarm_text.setSpacing(2)
         alarm_title = QLabel("Alarm sound")
         alarm_title.setObjectName("rowTitle")
         alarm_text.addWidget(alarm_title)
@@ -793,22 +1040,26 @@ class SettingsWindow:
         alarm_row.addLayout(alarm_text, 1)
         choose_alarm = QPushButton("Choose")
         choose_alarm.setObjectName("secondaryButton")
+        choose_alarm.setCursor(Qt.PointingHandCursor)
         choose_alarm.clicked.connect(self._choose_alarm_sound)
         alarm_row.addWidget(choose_alarm)
         default_alarm = QPushButton("Default")
         default_alarm.setObjectName("secondaryButton")
+        default_alarm.setCursor(Qt.PointingHandCursor)
         default_alarm.clicked.connect(self._reset_alarm_sound)
         alarm_row.addWidget(default_alarm)
         setup_layout.addLayout(alarm_row)
         layout.addWidget(setup)
         self._refresh_alarm_sound()
 
+        # ── Transcript card ───────────────────────────────────────────────
         transcript = QFrame()
         transcript.setObjectName("transcript")
         transcript_layout = QHBoxLayout(transcript)
-        transcript_layout.setContentsMargins(14, 12, 14, 12)
+        transcript_layout.setContentsMargins(16, 14, 16, 14)
         transcript_layout.setSpacing(12)
         transcript_text = QVBoxLayout()
+        transcript_text.setSpacing(4)
         transcript_label = QLabel("LAST TRANSCRIPT")
         transcript_label.setObjectName("sectionLabel")
         transcript_text.addWidget(transcript_label)
@@ -817,13 +1068,15 @@ class SettingsWindow:
         self._transcript_label.setWordWrap(True)
         transcript_text.addWidget(self._transcript_label)
         transcript_layout.addLayout(transcript_text, 1)
-        test = QPushButton("Test listen")
+        test = QPushButton("Test")
         test.setObjectName("secondaryButton")
+        test.setCursor(Qt.PointingHandCursor)
         test.clicked.connect(self._test_listen)
         transcript_layout.addWidget(test)
         layout.addWidget(transcript)
 
         layout.addStretch()
+
         credit = QLabel("App by Hiroshi Kelner")
         credit.setObjectName("credit")
         credit.setAlignment(Qt.AlignCenter)
@@ -840,140 +1093,6 @@ class SettingsWindow:
         self.root.show()
         return
 
-    def _show_tk(self):
-        if self.root is not None and self.root.winfo_exists():
-            self.root.deiconify()
-            self.root.lift()
-            self._refresh_model_status()
-            return
-
-        import tkinter as tk
-        import ctypes
-
-        if FONT_PATH.exists():
-            ctypes.windll.gdi32.AddFontResourceExW(str(FONT_PATH), 0x10, 0)
-
-        self.root = tk.Toplevel(self.app._tk_root)
-        self.root.title(APP_NAME)
-        self.root.iconbitmap(str(ICON_PATH))
-        self.root.configure(bg=BG)
-        self.root.geometry("500x640") #Window size
-        self.root.minsize(460, 620)
-        self.root.resizable(True, True)
-        set_dark_title_bar(self.root)
-        self.root.grid_columnconfigure(0, weight=1)
-        self.root.grid_rowconfigure(0, weight=1)
-
-        shell = tk.Frame(self.root, bg=BG)
-        shell.grid(row=0, column=0, sticky="nsew", padx=16, pady=(16, 4))
-        shell.grid_columnconfigure(0, weight=1)
-        shell.grid_rowconfigure(6, weight=1)
-
-        console = tk.Frame(shell, bg=PANEL, highlightthickness=1, highlightbackground=LINE)
-        console.grid(row=1, column=0, sticky="ew", pady=(0, 6))
-        console.grid_columnconfigure(1, weight=1)
-        self._mic_canvas = tk.Canvas(console, width=64, height=64, bg=PANEL,
-                                     highlightthickness=0)
-        self._mic_canvas.grid(row=0, column=0, rowspan=2, padx=(10, 8), pady=4)
-        self._status_var = tk.StringVar(value=self.app.status)
-        tk.Label(console, text="MICROPHONE", font=(FONT_FAMILY, 8, "bold"),
-                 fg=MUTED, bg=PANEL).grid(row=0, column=1, sticky="sw", pady=(5, 0))
-        tk.Label(console, textvariable=self._status_var, font=(FONT_FAMILY, 12, "bold"),
-                 fg=FG, bg=PANEL, anchor="w", wraplength=270, justify="left").grid(
-                     row=1, column=1, sticky="nw", pady=(0, 5), padx=(0, 8))
-        self._draw_microphone()
-
-        self._listen_button = tk.Button(
-            shell, text="Start listening", command=self.app._on_listen,
-            font=(FONT_FAMILY, 10, "bold"), fg=BG, bg=ACCENT,
-            activebackground=ACCENT, activeforeground="#1F1F1F", relief="flat",
-            padx=8, pady=0, height=1, cursor="hand2", borderwidth=0,
-            highlightthickness=0,
-        )
-        self._listen_button.grid(row=2, column=0, sticky="ew", pady=(0, 4))
-        tk.Label(shell, text="Try:  “Start a 25 minute timer”", font=(FONT_FAMILY, 9),
-                 fg=MUTED, bg=BG).grid(row=3, column=0, sticky="w", pady=(0, 5))
-
-        shortcut = tk.Frame(shell, bg=PANEL, highlightthickness=1, highlightbackground=LINE)
-        shortcut.grid(row=4, column=0, sticky="ew", pady=(0, 5))
-        shortcut.grid_columnconfigure(0, weight=1)
-        tk.Label(shortcut, text="GLOBAL SHORTCUT", font=(FONT_FAMILY, 8, "bold"),
-                 fg=MUTED, bg=PANEL).grid(row=0, column=0, sticky="w", padx=8, pady=(4, 2))
-        key_row = tk.Frame(shortcut, bg=PANEL)
-        key_row.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 4))
-        key_row.grid_columnconfigure(0, weight=1)
-        self._hotkey_var = tk.StringVar(value=self.app.hotkey)
-        self._hotkey_entry = tk.Entry(key_row, textvariable=self._hotkey_var,
-                                      font=(FONT_FAMILY, 10), fg=FG, bg=PANEL_ALT,
-                                      insertbackground=FG, relief="flat", bd=0,
-                                      highlightthickness=1, highlightbackground=LINE,
-                                      highlightcolor=ACCENT)
-        self._hotkey_entry.grid(row=0, column=0, sticky="ew", ipady=2, padx=(0, 6))
-        self._small_button(tk, key_row, "Capture", self._begin_hotkey_capture).grid(
-            row=0, column=1, padx=(0, 6))
-        self._small_button(tk, key_row, "Save", self._save_hotkey, accent=True).grid(row=0, column=2)
-        tk.Label(shortcut, text="Recording duration (seconds)", font=(FONT_FAMILY, 9),
-                 fg=FG, bg=PANEL).grid(row=4, column=0, sticky="w", padx=8, pady=(0, 3))
-        self._record_seconds_var = tk.IntVar(value=self.app.record_seconds)
-        record_spinbox = tk.Spinbox(
-            shortcut, from_=1, to=60, width=5, textvariable=self._record_seconds_var,
-            command=lambda: self.app.set_record_seconds(self._record_seconds_var.get()),
-            fg=FG, bg=PANEL_ALT, insertbackground=FG, relief="flat"
-        )
-        record_spinbox.grid(row=4, column=1, sticky="e", padx=8, pady=(0, 3))
-        record_spinbox.bind("<FocusOut>", lambda _event: self._save_record_seconds())
-        record_spinbox.bind("<Return>", lambda _event: self._save_record_seconds())
-
-        setup = tk.Frame(shell, bg=PANEL, highlightthickness=1, highlightbackground=LINE)
-        setup.grid(row=5, column=0, sticky="ew", pady=(0, 5))
-        setup.grid_columnconfigure(0, weight=1)
-        tk.Label(setup, text="SETUP", font=(FONT_FAMILY, 8, "bold"),
-                 fg=MUTED, bg=PANEL).grid(row=0, column=0, sticky="w", padx=8, pady=(4, 1))
-        self._model_var = tk.StringVar()
-        tk.Label(setup, text="Voice model", font=(FONT_FAMILY, 10, "bold"),
-                 fg=FG, bg=PANEL).grid(row=1, column=0, sticky="w", padx=8, pady=(1, 0))
-        tk.Label(setup, textvariable=self._model_var, font=(FONT_FAMILY, 9),
-                 fg=MUTED, bg=PANEL).grid(row=2, column=0, sticky="w", padx=8, pady=(0, 2))
-        self._model_button = self._small_button(tk, setup, "Install", self._install_voice_model)
-        self._model_button.grid(row=1, column=1, rowspan=2, sticky="e", padx=8)
-
-        tk.Frame(setup, bg=LINE, height=1).grid(row=3, column=0, columnspan=2, sticky="ew", padx=14)
-        tk.Label(setup, text="Alarm sound", font=(FONT_FAMILY, 10, "bold"),
-                 fg=FG, bg=PANEL).grid(row=4, column=0, sticky="w", padx=8, pady=(4, 0))
-        self._alarm_var = tk.StringVar(value=self._alarm_sound_text())
-        tk.Label(setup, textvariable=self._alarm_var, font=(FONT_FAMILY, 9),
-                 fg=MUTED, bg=PANEL).grid(row=5, column=0, sticky="w", padx=8, pady=(0, 4))
-        alarm_buttons = tk.Frame(setup, bg=PANEL)
-        alarm_buttons.grid(row=4, column=1, rowspan=2, sticky="e", padx=8)
-        self._small_button(tk, alarm_buttons, "Choose", self._choose_alarm_sound).pack(
-            side="left", padx=(0, 4)
-        )
-        self._small_button(tk, alarm_buttons, "Default", self._reset_alarm_sound).pack(
-            side="left"
-        )
-        self._refresh_model_status()
-
-        transcript = tk.Frame(shell, bg=BG)
-        transcript.grid(row=6, column=0, sticky="ew")
-        transcript.grid_columnconfigure(0, weight=1)
-        tk.Label(transcript, text="LAST TRANSCRIPT", font=(FONT_FAMILY, 8, "bold"),
-                 fg=MUTED, bg=BG).grid(row=0, column=0, sticky="w")
-        self._transcript_var = tk.StringVar(value=self.app.transcript or "—")
-        tk.Label(transcript, textvariable=self._transcript_var, font=(FONT_FAMILY, 10),
-                 fg=FG, bg=BG, wraplength=420, justify="left", anchor="w").grid(
-                     row=1, column=0, sticky="ew", pady=(4, 0))
-        self._small_button(tk, transcript, "Test listen", self._test_listen).grid(
-            row=0, column=1, rowspan=2, sticky="e", padx=(10, 0))
-
-        credit = tk.Label(shell, text="App by Hiroshi Kelner", font=(FONT_FAMILY, 8, "underline"),
-                          fg=MUTED, bg=BG, cursor="hand2")
-        credit.grid(row=7, column=0, sticky="s", pady=(6, 0))
-        credit.bind("<Button-1>", lambda _event: webbrowser.open("https://github.com/Hiroshi-Kelner"))
-
-        self.root.protocol("WM_DELETE_WINDOW", self.root.withdraw)
-        self._set_listening(self.app.listening)
-        self._update_mic_animation()
-
     def _apply_styles(self):
         self.root.setStyleSheet(f"""
             QMainWindow, QWidget#central {{
@@ -984,34 +1103,47 @@ class SettingsWindow:
                 background: transparent;
             }}
             QLabel#appTitle {{
-                font-size: 20px;
+                font-size: 22px;
                 font-weight: 700;
-                letter-spacing: 0px;
+                letter-spacing: -0.3px;
             }}
             QLabel#stateBadge {{
                 color: {MUTED};
+                background-color: {PANEL};
                 border: 1px solid {LINE};
-                border-radius: 10px;
-                padding: 4px 9px;
-                font-size: 9px;
+                border-radius: 11px;
+                padding: 5px 12px;
+                font-size: 10px;
                 font-weight: 700;
+                letter-spacing: 0.8px;
             }}
             QLabel#sectionLabel {{
                 color: {MUTED};
-                font-size: 9px;
+                font-size: 10px;
                 font-weight: 700;
+                letter-spacing: 1px;
             }}
             QLabel#statusText {{
-                font-size: 16px;
-                font-weight: 700;
+                font-size: 15px;
+                font-weight: 600;
+                line-height: 1.3;
             }}
             QLabel#rowTitle {{
                 font-size: 13px;
-                font-weight: 700;
+                font-weight: 600;
+            }}
+            QLabel#rowLabel {{
+                font-size: 13px;
+                color: {FG};
             }}
             QLabel#muted {{
                 color: {MUTED};
-                font-size: 11px;
+                font-size: 12px;
+            }}
+            QLabel#hint {{
+                color: {MUTED};
+                font-size: 12px;
+                padding: 2px 0 4px 0;
             }}
             QLabel#transcriptText {{
                 color: {FG};
@@ -1019,52 +1151,87 @@ class SettingsWindow:
             }}
             QLabel#credit {{
                 color: {MUTED};
-                font-size: 9px;
+                font-size: 11px;
                 text-decoration: underline;
+                padding-top: 4px;
             }}
             QFrame#console {{
                 background-color: {PANEL};
                 border: 1px solid {LINE};
-                border-radius: 12px;
+                border-radius: 14px;
             }}
             QFrame#panel {{
                 background-color: {PANEL};
                 border: 1px solid {LINE};
-                border-radius: 12px;
+                border-radius: 14px;
             }}
             QFrame#transcript {{
-                background-color: {BG};
+                background-color: {PANEL};
                 border: 1px solid {LINE};
-                border-radius: 12px;
+                border-radius: 14px;
             }}
             QFrame#separator {{
                 background-color: {LINE};
                 border: none;
                 max-height: 1px;
+                margin: 4px 0;
             }}
             QLineEdit#hotkey {{
                 background-color: {PANEL_ALT};
                 color: {FG};
                 border: 1px solid {LINE};
-                border-radius: 8px;
-                padding: 8px 10px;
+                border-radius: 9px;
+                padding: 8px 12px;
+                font-size: 13px;
                 selection-background-color: {ACCENT};
                 selection-color: {BG};
             }}
             QLineEdit#hotkey:focus {{
                 border: 1px solid {ACCENT};
             }}
+            QSpinBox {{
+                background-color: {PANEL_ALT};
+                color: {FG};
+                border: 1px solid {LINE};
+                border-radius: 8px;
+                padding: 4px 8px;
+                min-width: 70px;
+            }}
+            QSpinBox::up-button, QSpinBox::down-button {{
+                width: 0px;
+                border: none;
+            }}
+            QSpinBox:focus {{
+                border: 1px solid {ACCENT};
+            }}
+            QCheckBox {{
+                color: {FG};
+                spacing: 8px;
+                font-size: 13px;
+            }}
+            QCheckBox::indicator {{
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                border: 1px solid {LINE};
+                background: {PANEL_ALT};
+            }}
+            QCheckBox::indicator:checked {{
+                background-color: {ACCENT};
+                border-color: {ACCENT};
+            }}
             QPushButton {{
                 color: {FG};
                 background-color: {PANEL_ALT};
                 border: 1px solid {LINE};
-                border-radius: 8px;
-                padding: 8px 12px;
+                border-radius: 9px;
+                padding: 8px 14px;
                 font-size: 12px;
-                font-weight: 700;
+                font-weight: 600;
             }}
             QPushButton:hover {{
-                border-color: {ACCENT};
+                background-color: {PANEL_HOVER};
+                border-color: #555555;
             }}
             QPushButton:pressed {{
                 background-color: {LINE};
@@ -1073,75 +1240,42 @@ class SettingsWindow:
                 color: {MUTED};
                 background-color: {PANEL};
             }}
-            QPushButton#primaryButton {{
+            QToolButton#primaryButton {{
                 color: {BG};
                 background-color: {ACCENT};
                 border: none;
-                font-size: 14px;
+                font-size: 12px;
+                font-weight: 600;
+                border-radius: 9px;
+                padding: 8px 14px;
             }}
-            QPushButton#primaryButton:hover {{
-                background-color: {FG};
+            QToolButton#primaryButton:hover {{
+                background-color: {ACCENT_SOFT};
+            }}
+            QToolButton#primaryButton:disabled {{
+                color: {MUTED};
+                background-color: {PANEL_ALT};
             }}
             QPushButton#accentButton {{
                 color: {BG};
                 background-color: {ACCENT};
                 border: none;
             }}
+            QPushButton#accentButton:hover {{
+                background-color: {ACCENT_SOFT};
+            }}
             QPushButton#secondaryButton {{
                 background-color: {PANEL_ALT};
                 color: {FG};
             }}
+            QScrollBar:vertical {{ background: {BG}; width: 8px; margin: 0; }}
+            QScrollBar::handle:vertical {{ background: {LINE}; border-radius: 4px; min-height: 30px; }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: {BG}; }}
             *:focus {{
                 outline: none;
             }}
         """)
-
-    @staticmethod
-    def _small_button(tk, parent, text, command, accent=False):
-        return tk.Button(
-            parent, text=text, command=command, font=(FONT_FAMILY, 9, "bold"),
-            fg=BG if accent else FG, bg=ACCENT if accent else PANEL_ALT,
-            activeforeground=BG if accent else FG,
-            activebackground=ACCENT if accent else PANEL_ALT,
-            relief="flat", padx=6, pady=0, height=1, cursor="hand2", borderwidth=0,
-            highlightthickness=0,
-        )
-
-    def _draw_microphone(self):
-        canvas = self._mic_canvas
-        if canvas is None or not canvas.winfo_exists():
-            return
-        canvas.delete("mic")
-        cx, cy = 42, 42
-        if self.app.speaking:
-            radius = 30 + int(4 * (1 + math.sin(self._pulse_phase)))
-            canvas.create_oval(
-                cx - radius,
-                cy - radius,
-                cx + radius,
-                cy + radius,
-                outline=ACCENT,
-                width=2,
-                tags="mic",
-            )
-        canvas.create_oval(34, 17, 50, 47, fill=FG, outline=FG, tags="mic")
-        canvas.create_rectangle(34, 35, 50, 47, fill=FG, outline=FG, tags="mic")
-        canvas.create_arc(
-            27, 32, 57, 61, start=180, extent=180, style="arc",
-            outline=ACCENT if self.app.listening else MUTED, width=2, tags="mic",
-        )
-        canvas.create_line(42, 60, 42, 67, fill=MUTED, width=2, tags="mic")
-        canvas.create_line(33, 68, 51, 68, fill=MUTED, width=2, tags="mic")
-
-    def _update_mic_animation(self):
-        if self.root is None or not self.root.winfo_exists():
-            return
-        if self.app.speaking:
-            self._pulse_phase += 0.35
-            self._draw_microphone()
-            self._pulse_after_id = self.root.after(70, self._update_mic_animation)
-        else:
-            self._pulse_after_id = None
 
     def _refresh_model_status(self):
         if self._model_label is None or self.root is None:
@@ -1154,7 +1288,7 @@ class SettingsWindow:
             "Voice model not installed"
         )
         action = self._load_voice_model if installed else self._install_voice_model
-        label = "Load voice model" if installed else "Install voice model"
+        label = "Load" if installed else "Install"
         self._model_action = action
         self._model_button.setEnabled(True)
         self._model_button.setText(label)
@@ -1181,20 +1315,20 @@ class SettingsWindow:
         self.app.post_ui(self._set_listening, listening)
 
     def _set_listening(self, listening: bool):
+        from PySide6.QtGui import QIcon
+
         if self.root is None:
             return
-        self._mic_indicator.set_state(listening=listening, speaking=self.app.speaking)
+        self._listen_button.setIcon(QIcon(str(MIC_ACTIVE_ICON_PATH if listening else MIC_IDLE_ICON_PATH)))
         self._listen_button.setEnabled(not listening)
-        self._listen_button.setText("Listening…" if listening else "Start listening")
+        self._listen_button.setText("Listening…" if listening else "Listen")
 
     def set_speaking(self, speaking: bool):
         self.app.speaking = speaking
         self.app.post_ui(self._set_speaking, speaking)
 
     def _set_speaking(self, speaking: bool):
-        if self.root is None:
-            return
-        self._mic_indicator.set_state(listening=self.app.listening, speaking=speaking)
+        pass
 
     def _install_voice_model(self):
         self._model_button.setEnabled(False)
@@ -1221,12 +1355,6 @@ class SettingsWindow:
         self._refresh_model_status()
         self._model_label.setText(message)
 
-    def _save_record_seconds(self):
-        try:
-            self.app.set_record_seconds(self._record_seconds_var.get())
-        except (tk.TclError, ValueError):
-            self._record_seconds_var.set(self.app.record_seconds)
-
     def _alarm_sound_text(self):
         path = self.app.alarm_sound_path
         return Path(path).name if path else "Repeating default beeps"
@@ -1235,8 +1363,6 @@ class SettingsWindow:
         text = self._alarm_sound_text()
         if self._alarm_sound_label is not None:
             self._alarm_sound_label.setText(text)
-        if self._alarm_var is not None:
-            self._alarm_var.set(text)
 
     def _choose_alarm_sound(self):
         from PySide6.QtWidgets import QFileDialog
@@ -1320,27 +1446,6 @@ class SettingsWindow:
         self._hotkey_filter = HotkeyCaptureFilter(self)
         QApplication.instance().installEventFilter(self._hotkey_filter)
 
-    def _capture_hotkey(self, event):
-        key = event.keysym.lower()
-        if key in {"shift_l", "shift_r", "control_l", "control_r", "alt_l", "alt_r", "super_l", "super_r"}:
-            return "break"
-        modifiers = []
-        if event.state & 0x4:
-            modifiers.append("ctrl")
-        if event.state & 0x8 or event.state & 0x20000:
-            modifiers.append("alt")
-        if event.state & 0x1:
-            modifiers.append("shift")
-        if key == "space":
-            key = "space"
-        elif len(key) == 1:
-            key = key
-        else:
-            key = key.replace("_l", "").replace("_r", "")
-        self._hotkey_var.set("+".join((*modifiers, key)))
-        self.root.unbind_all("<KeyPress>")
-        return "break"
-
 
 # ---------------------------------------------------------------------------
 # Main application
@@ -1354,6 +1459,7 @@ class VoiceTimerApp:
         self._qt_app = None
         self._notifier = None
         self._notification_error = None
+        self._ui_dispatcher = UiDispatcher()
         self.timer_windows = []
         self._ui_queue = queue.Queue()
         self.status = "Ready"
@@ -1362,6 +1468,9 @@ class VoiceTimerApp:
         self.hotkey = DEFAULT_HOTKEY
         self._hotkey_handle = None
         self.record_seconds = DEFAULT_RECORD_SECONDS
+        self.tts_speed = DEFAULT_TTS_SPEED
+        self.tts_volume = 100
+        self.tts_voice = "female"
         try:
             saved_settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
             if not isinstance(saved_settings, dict):
@@ -1373,7 +1482,22 @@ class VoiceTimerApp:
             self.record_seconds = max(1, min(60, int(saved_settings.get("record_seconds", DEFAULT_RECORD_SECONDS))))
         except (TypeError, ValueError):
             self.record_seconds = DEFAULT_RECORD_SECONDS
+        try:
+            self.tts_speed = max(
+                MIN_TTS_SPEED,
+                min(MAX_TTS_SPEED, int(saved_settings.get("tts_speed", DEFAULT_TTS_SPEED))),
+            )
+        except (TypeError, ValueError):
+            self.tts_speed = DEFAULT_TTS_SPEED
+        try:
+            self.tts_volume = max(0, min(100, int(saved_settings.get("tts_volume", 100))))
+        except (TypeError, ValueError):
+            self.tts_volume = 100
+        self.tts_voice = saved_settings.get("tts_voice", "female")
+        if self.tts_voice not in ("female", "male"):
+            self.tts_voice = "female"
         self.alarm_sound_path = saved_settings.get("alarm_sound")
+        self.announce_timer = bool(saved_settings.get("announce_timer", True))
         if not isinstance(self.alarm_sound_path, str):
             self.alarm_sound_path = None
         self.settings = SettingsWindow(self)
@@ -1382,17 +1506,19 @@ class VoiceTimerApp:
         self._ui_queue.put((callback, args))
 
     def _poll_ui_queue(self):
-        while True:
-            try:
-                callback, args = self._ui_queue.get_nowait()
-            except queue.Empty:
-                break
-            callback(*args)
-        if self._notifier is not None:
-            self._notifier.update()
-        if self._qt_app is not None:
-            from PySide6.QtCore import QTimer
-            QTimer.singleShot(40, self._poll_ui_queue)
+        try:
+            while True:
+                try:
+                    callback, args = self._ui_queue.get_nowait()
+                except queue.Empty:
+                    break
+                callback(*args)
+            if self._notifier is not None:
+                self._notifier.update()
+        finally:
+            if self._qt_app is not None:
+                from PySide6.QtCore import QTimer
+                QTimer.singleShot(40, self._poll_ui_queue)
 
     # ---- tray icon image ----
     def _create_icon_image(self):
@@ -1430,16 +1556,23 @@ class VoiceTimerApp:
         self._register_hotkey()
 
     def set_hotkey(self, hotkey: str):
-        import keyboard
-
         if not hotkey:
             raise ValueError("enter a key combination")
-        new_handle = keyboard.add_hotkey(hotkey, self._on_listen)
-        if self._hotkey_handle is not None:
-            keyboard.remove_hotkey(self._hotkey_handle)
-        self._hotkey_handle = new_handle
+        combo = parse_shortcut(hotkey)
+        if self._hotkey_handle is None or self._hotkey_handle.combo != combo:
+            new_handle = GlobalHotkey(combo, self._on_hotkey)
+            if self._hotkey_handle is not None:
+                self._hotkey_handle.stop()
+            self._hotkey_handle = new_handle
         self.hotkey = hotkey
         self._save_settings()
+
+    def _on_hotkey(self):
+        import winsound
+
+        if not self.listening:
+            winsound.MessageBeep()  # audible proof that the shortcut fired
+            self._on_listen()
 
     def _save_settings(self):
         try:
@@ -1453,6 +1586,10 @@ class VoiceTimerApp:
         saved_settings["hotkey"] = self.hotkey
         saved_settings["alarm_sound"] = self.alarm_sound_path
         saved_settings["record_seconds"] = self.record_seconds
+        saved_settings["announce_timer"] = self.announce_timer
+        saved_settings["tts_speed"] = self.tts_speed
+        saved_settings["tts_volume"] = self.tts_volume
+        saved_settings["tts_voice"] = self.tts_voice
         SETTINGS_PATH.write_text(
             json.dumps(saved_settings, indent=2), encoding="utf-8"
         )
@@ -1463,6 +1600,29 @@ class VoiceTimerApp:
             self._save_settings()
         except Exception as e:
             self.settings.set_status(f"Could not save recording duration: {e}")
+
+    def set_tts_speed(self, speed_percent: int):
+        self.tts_speed = max(MIN_TTS_SPEED, min(MAX_TTS_SPEED, int(speed_percent)))
+        try:
+            self._save_settings()
+        except Exception as e:
+            self.settings.set_status(f"Could not save speech speed: {e}")
+
+    def set_tts_volume(self, volume_percent: int):
+        self.tts_volume = max(0, min(100, int(volume_percent)))
+        try:
+            self._save_settings()
+        except Exception as e:
+            self.settings.set_status(f"Could not save speech volume: {e}")
+
+    def set_tts_voice(self, voice: str):
+        if voice not in ("female", "male"):
+            return
+        self.tts_voice = voice
+        try:
+            self._save_settings()
+        except Exception as e:
+            self.settings.set_status(f"Could not save voice: {e}")
 
     def set_alarm_sound(self, path):
         previous_path = self.alarm_sound_path
@@ -1477,6 +1637,30 @@ class VoiceTimerApp:
         timer_window = create_timer_window(self, duration_seconds)
         self.timer_windows.append(timer_window)
         timer_window.show()
+        if self.announce_timer:
+            def speak_confirmation():
+                import pyttsx3
+                engine = pyttsx3.init()
+                default_rate = engine.getProperty("rate")
+                engine.setProperty(
+                    "rate", round(default_rate * self.tts_speed / 100)
+                )
+                engine.setProperty("volume", self.tts_volume / 100)
+                voices = engine.getProperty("voices") or []
+                for voice in voices:
+                    gender = str(getattr(voice, "gender", "") or "").lower()
+                    details = f"{getattr(voice, 'name', '')} {getattr(voice, 'id', '')}".lower()
+                    if self.tts_voice in gender or self.tts_voice in details:
+                        engine.setProperty("voice", voice.id)
+                        break
+                engine.say(format_timer_confirmation(duration_seconds))
+                engine.runAndWait()
+                engine.stop()
+            threading.Thread(target=speak_confirmation, daemon=True).start()
+
+    def set_announce_timer(self, enabled):
+        self.announce_timer = bool(enabled)
+        self._save_settings()
 
     def timer_finished(self, timer_window):
         if self._notifier is None:
@@ -1516,6 +1700,7 @@ class VoiceTimerApp:
         try:
             self.set_hotkey(self.hotkey)
         except Exception as e:
+            self.settings.show()
             self.settings.set_status(f"Shortcut unavailable: {e}")
 
     def _on_listen(self, icon=None, item=None):
@@ -1524,18 +1709,14 @@ class VoiceTimerApp:
         threading.Thread(target=self.listen_and_act, daemon=True).start()
 
     def _on_settings(self, icon=None, item=None):
-        self.post_ui(self.settings.show)
+        self._ui_dispatcher.requested.emit(self.settings.show, ())
 
     def _on_tray_click(self, icon=None, item=None):
         self._on_listen()
 
     def _on_quit(self, icon=None, item=None):
         if self._hotkey_handle is not None:
-            try:
-                import keyboard
-                keyboard.remove_hotkey(self._hotkey_handle)
-            except Exception:
-                pass
+            self._hotkey_handle.stop()
         if self.icon:
             self.icon.stop()
         self.post_ui(self._quit_ui)
@@ -1667,27 +1848,25 @@ def main():
     splash = QWidget()
     splash.setWindowTitle(APP_NAME)
     splash.setWindowFlag(Qt.MSWindowsFixedSizeDialogHint)
-    splash.setFixedSize(420, 170)
+    splash.setFixedSize(400, 160)
     if ICON_PATH.exists():
         splash.setWindowIcon(QIcon(str(ICON_PATH)))
     set_dark_title_bar(splash)
 
     layout = QVBoxLayout(splash)
-    layout.setContentsMargins(24, 20, 24, 20)
-    layout.setSpacing(10)
+    layout.setContentsMargins(28, 24, 28, 24)
+    layout.setSpacing(12)
     title = QLabel(APP_NAME)
     title.setObjectName("appTitle")
     layout.addWidget(title)
-    status = QLabel("Starting (this may take a while)…")
+    status = QLabel("Starting…")
     status.setObjectName("statusText")
     status.setWordWrap(True)
     layout.addWidget(status)
     progress = QProgressBar()
-    # Model initialization has no reliable completion estimate; use a busy
-    # indicator instead of suggesting a percentage that stalls and jumps.
     progress.setRange(0, 0)
     progress.setTextVisible(False)
-    progress.setFixedHeight(6)
+    progress.setFixedHeight(5)
     layout.addWidget(progress)
     splash.setStyleSheet(f"""
         QWidget {{
@@ -1698,21 +1877,21 @@ def main():
             background: transparent;
         }}
         QLabel#appTitle {{
-            font-size: 14px;
+            font-size: 16px;
             font-weight: 700;
         }}
         QLabel#statusText {{
             color: {MUTED};
-            font-size: 10px;
+            font-size: 12px;
         }}
         QProgressBar {{
             background: {PANEL};
             border: none;
-            border-radius: 3px;
+            border-radius: 2px;
         }}
         QProgressBar::chunk {{
-            background: #6FAFA5;
-            border-radius: 3px;
+            background: {SUCCESS};
+            border-radius: 2px;
         }}
     """)
     splash.show()

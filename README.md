@@ -73,6 +73,12 @@ combination, or enter a keyboard combination in the text field, then select
 The shortcut must be a valid combination supported by the `keyboard` package.
 If Windows or another app has reserved a combination, choose another one.
 
+### Timer voice confirmation
+
+Use **Speak with timer confirmation** to toggle spoken timer confirmations.
+Adjust **Speech speed** from 50% to 200%; 100% uses the speech engine's default
+rate. Both settings are saved in `settings.json`.
+
 ### Alarm sound
 
 Choose **Alarm sound -> Choose** to select a local audio file. The app will
@@ -110,15 +116,15 @@ not remove the project files or application settings.
 | Path | Purpose |
 | --- | --- |
 | `main.pyw` | Main application entry point |
-| `settings.json` | Saved global shortcut, alarm sound path, and recording duration |
+| `settings.json` | Saved shortcut, alarm sound, recording duration, and timer speech settings |
 | `icon.ico` | Application and tray icon |
 | `GoogleSans-VariableFont_GRAD,opsz,wght.ttf` | Interface font |
 | `faster-whisper-base.en\` | Downloaded local speech model |
 | `add_to_startup.bat` | Add the app to Windows Startup |
 | `remove_from_startup.bat` | Remove the app from Windows Startup |
 
-Keep `settings.json` writable. The app updates its shortcut, alarm, and recording duration settings
-inside this file.
+Keep `settings.json` writable. The app updates its shortcut, alarm, recording
+duration, and timer speech settings inside this file.
 
 ## Troubleshooting
 
