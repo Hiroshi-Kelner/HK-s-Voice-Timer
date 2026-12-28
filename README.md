@@ -1,144 +1,123 @@
 # HK's Voice Timer
 
-HK's Voice Timer is a lightweight Windows countdown timer that uses local AI speech recognition to set timers through voice commands and runs quietly in the system tray. The app uses Whisper base.en through faster-whisper to recognize speech locally.
+HK's Voice Timer is a Windows countdown timer that starts from spoken durations. It runs from the system tray and uses the English Whisper `base.en` model through `faster-whisper` for local speech recognition.
 
 ## Features
 
-- Start timers with a tray action or the default global shortcut, **Shift+F1**.
-- Recognize hours, minutes, and seconds using natural spoken phrases.
-- View the app status, microphone state, and latest transcript.
+- Start listening from the system tray or with the default global shortcut, **Shift+F1**.
+- Recognize spoken hours, minutes, and seconds, including phrases such as “one hour and 30 minutes.”
+- Configure the recording window, shortcut, and spoken timer confirmation.
+- Adjust confirmation speech speed and volume, and choose a male or female system voice.
 - Use a custom alarm sound or the built-in repeating beep.
-- Receive Windows notifications when a timer finishes.
-- Test microphone transcription without opening a timer.
-- Change the global shortcut and alarm sound from the settings window.
-- Add or remove an automatic Windows Startup launch.
-- Keep microphone processing local by using the downloaded speech model.
+- Receive a Windows notification when a timer finishes.
+- Test microphone transcription without starting a timer and view the latest transcript.
+- Optionally add or remove the app from Windows Startup.
 
 ## Requirements
 
 - Windows 10 or Windows 11
 - Python 3.10 or newer
 - A working microphone with Windows microphone access enabled
-- Internet access only if the speech model needs to be downloaded
+- Internet access to download the voice model if it is not already installed
 
-The app uses PySide6 for its desktop interface and `sounddevice` for microphone
-capture. Install the Python dependencies with:
+Install the Python dependencies from the project folder:
 
 ```powershell
 python -m pip install -r requirements.txt
 ```
 
-## Speech model
+Run the app with:
 
-The app downloads `Systran/faster-whisper-base.en` into:
-
-```text
-faster-whisper-base.en\
+```powershell
+pythonw main.pyw
 ```
 
-The model recognizes English speech, uses CPU int8 inference and voice activity
-detection, and stays loaded in the main process while the app runs. On startup,
-the app displays a loading status and then minimizes to the system tray.
+You can also run `python main.pyw` to see console output while troubleshooting.
 
-If the model directory or model weights are missing, open the app settings (right click on system tray icon) and use the setup tool. The app downloads the model into the application folder. 
+## Voice model
+
+The app uses the `Systran/faster-whisper-base.en` model. It stores the model in the project's `faster-whisper-base.en\` directory and runs inference locally on the CPU using int8. The model is loaded when the app starts.
+
+If the model is missing or incomplete, open the settings window from the tray menu and use **SETUP → Voice model → Install**. Model installation requires an internet connection. The model directory should contain `config.json` and `model.bin`.
 
 ## Using the app
 
-1. Open **HK's Voice Timer** from the system tray. Click once to start listening directly. Right click and click on "Open Settings" to open settings
-2. Speak a duration clearly within the three-second listening window.
-3. When the duration is recognized, a countdown window opens.
-4. Close the countdown window to stop its alarm.
+1. Start the app. It stays available in the system tray.
+2. Click the tray icon or press the configured global shortcut to listen. You can also use **Listen** in the settings window.
+3. Speak a duration during the recording window. The default is three seconds; change it under **Recording duration** in settings.
+4. When a duration is recognized, the app opens a countdown window. If spoken confirmation is enabled, the app announces the timer using the configured system voice.
+5. When the countdown ends, the app sends a Windows notification and plays the alarm. Close the countdown window to stop the alarm.
 
-Example phrases include:
-- Full command ; "Start a 25 minute timer"
-- Or just the time ; "12 minutes"
+Examples:
 
-If no supported duration is found, the app displays
-`Could not understand a duration. Try again.` It also keeps the recognized text
-in **LAST TRANSCRIPT** for troubleshooting.
+- “Start a 25 minute timer”
+- “12 minutes”
+- “One hour and 30 minutes”
+
+If no supported duration is found, the app displays `Could not understand a duration. Try again.` The recognized text is shown under **LAST TRANSCRIPT** to help troubleshoot recognition.
 
 ## Settings
 
-Open the app from the tray menu (right click) and then adjust these options:
+Right-click the tray icon and open the settings window.
 
-### Global shortcut
+### Shortcut and recording duration
 
-The default shortcut is `Shift+F1`. Use **Capture** to press a new
-combination, or enter a keyboard combination in the text field, then select
-**Save**.
+The default global shortcut is `Shift+F1`. Use **Capture** to record a new key combination, or enter one in the field and select **Save**. If the shortcut is already reserved by Windows or another app, choose a different combination.
 
-The shortcut must be a valid combination supported by the `keyboard` package.
-If Windows or another app has reserved a combination, choose another one.
+Use **Recording duration** to set how long the app listens for each command (1–60 seconds).
 
 ### Timer voice confirmation
 
-Use **Speak with timer confirmation** to toggle spoken timer confirmations.
-Adjust **Speech speed** from 50% to 200%; 100% uses the speech engine's default
-rate. Both settings are saved in `settings.json`.
+Use **Speak with timer confirmation** to enable or disable spoken confirmations when a timer starts. Adjust **Speech speed** and **Speech volume**, or choose the **Voice**. Available voices depend on the voices installed in Windows. These preferences are saved in `settings.json`.
 
 ### Alarm sound
 
-Choose **Alarm sound -> Choose** to select a local audio file. The app will
-loop it after the timer reaches zero. Select **Default** to restore the
-built-in repeating beep.
-
-The custom sound path is saved in `settings.json`. If the file is moved or
-deleted, the app reports the problem and falls back to the default beep.
+Choose **Alarm sound → Choose** to select a local audio file. The selected sound loops after the timer reaches zero. Choose **Default** to restore the built-in repeating beep. If the selected file is moved or deleted, the app reports the problem and falls back to the default beep.
 
 ### Test listen
 
-**Test listen** records and transcribes speech for the same three-second
-window, but it does not start a timer. Use this to check microphone access,
-speech recognition, and spoken-duration parsing.
+Select **Test** beside **LAST TRANSCRIPT** to record and transcribe speech for the configured recording duration without starting a timer. Use this to check microphone access, speech recognition, and duration parsing.
 
 ## Configuration and files
 
 | Path | Purpose |
 | --- | --- |
-| `main.pyw` | Main application entry point |
-| `settings.json` | Saved shortcut, alarm sound, recording duration, and timer speech settings |
+| `main.pyw` | Application entry point |
+| `requirements.txt` | Python dependencies |
+| `settings.json` | Saved shortcut, alarm sound, recording duration, and spoken-confirmation preferences |
 | `icon.ico` | Application and tray icon |
 | `GoogleSans-VariableFont_GRAD,opsz,wght.ttf` | Interface font |
 | `faster-whisper-base.en\` | Downloaded local speech model |
 | `add_to_startup.bat` | Add the app to Windows Startup |
 | `remove_from_startup.bat` | Remove the app from Windows Startup |
 
-Keep `settings.json` writable. The app updates its shortcut, alarm, recording
-duration, and timer speech settings inside this file.
+Keep `settings.json` writable so the app can save preference changes.
 
 ## Troubleshooting
 
-### The app says the voice model is missing
+### The voice model is missing
 
-Open the app and select **SETUP -> Voice model -> Install**. If downloading
-fails, verify internet access and rerun the installer from the app. The model
-directory must contain `config.json` and `model.bin`.
+Open settings and select **SETUP → Voice model → Install**. Check your internet connection if the download fails. Confirm the model directory contains `config.json` and `model.bin`.
 
 ### No speech is recognized
 
-- Confirm that the correct microphone is selected as the Windows default input.
+- Confirm the correct microphone is selected as the Windows default input.
 - Allow microphone access for desktop apps in Windows Privacy settings.
-- Reduce nearby noise and speak within the three-second recording window.
-- Use **Test listen** and compare the **LAST TRANSCRIPT** text.
+- Reduce background noise and speak clearly during the recording window.
+- Use **Test** and check the **LAST TRANSCRIPT** text.
 
-### The timer is not created
+### A timer is not created
 
-Speak an explicit supported unit such as "minutes," "seconds," or "hours."
-The test listener can confirm whether transcription recognized a duration.
+Include an explicit supported unit such as “minutes,” “seconds,” or “hours.” Use **Test** to check whether the app transcribed a duration.
 
 ### The shortcut does not work
 
-Open the app settings, capture a different shortcut, and select **Save**. If
-an unsupported hotkey is entered, the app reports `Shortcut unavailable`.
+Capture or enter a different shortcut and select **Save**. Another app or Windows may have reserved the current combination.
 
 ### Notifications or the alarm do not appear
 
-Check Windows notification permissions. Timer windows remain open when timers
-finish and continue looping the alarm until the window is closed.
+Check Windows notification permissions and audio output. The countdown window remains open when the timer finishes, and the alarm loops until you close that window.
 
 ## Privacy
 
-Speech is recorded and transcribed locally with Whisper base.en. The app does
-not require a cloud speech API. The duration phrase is only held in the app's
-current transcript display; the app settings store only the hotkey and alarm
-sound path.
+Speech is transcribed locally with Whisper `base.en`; the app does not use a cloud speech-recognition API. The transcript is displayed in the app for troubleshooting. App preferences, including the shortcut, alarm path, recording duration, and spoken-confirmation settings, are stored in `settings.json`.
